@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>docker-compose依存グラフビジュアライザー</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { background-color: #030712; }
+  canvas { cursor: grab; }
+  canvas:active { cursor: grabbing; }
+</style>
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen font-sans">
+<div class="flex h-screen overflow-hidden">
+  <!-- Sidebar -->
+  <div class="w-80 flex-shrink-0 bg-gray-900 border-r border-gray-800 flex flex-col">
+    <div class="p-4 border-b border-gray-800">
+      <h1 class="text-lg font-bold text-white mb-1">docker-compose ビジュアライザー</h1>
+      <p class="text-xs text-gray-400">YAMLを貼り付けてグラフを描画</p>
+    </div>
+    <div class="flex-1 overflow-y-auto p-4">
+      <textarea id="yamlInput" rows="16" class="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 resize-none text-gray-200" aria-label="docker-compose.yml内容" spellcheck="false"></textarea>
+      <div class="flex gap-2 mt-2">
+        <button id="parseBtn" class="flex-1 bg-blue-600 hover:bg-blue-700 text-white py-2 rounded text-sm font-semibold transition" aria-label="グラフを描画">描画</button>
+        <button id="sampleBtn" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-2 rounded text-sm transition" aria-label="サンプルを読み込む">サンプル</button>
+      </div>
+      <p id="parseError" class="text-red-400 text-xs mt-2 hidden"></p>
+    </div>
+    <!-- Service Detail Panel -->
+    <div id="detailPanel" class="hidden border-t border-gray-800 p-4">
+      <h2 class="text-sm font-semibold text-blue-400 mb-2" id="detailName"></h2>
+      <div id="detailContent" class="text-xs space-y-1.5 text-gray-300"></div>
+    </div>
+    <!-- Legend -->
+    <div class="border-t border-gray-800 p-3 text-xs text-gray-500 space-y-1">
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-blue-500 inline-block"></span> 通常サービス</div>
+      <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-green-500 inline-block"></span> ポート公開あり</div>
+      <div class="flex items-center gap-2"><span class="w-3 h-3 inline-block border-t-2 border-yellow-400"></span> depends_on</div>
+    </div>
+  </div>
+
+  <!-- Canvas Area -->
+  <div class="flex-1 relative overflow-hidden">
+    <canvas id="graphCanvas" aria-label="docker-composeサービス依存グラフ"></canvas>
+    <div class="absolute top-3 right-3 flex gap-2">
+      <button id="zoomIn" class="bg-gray-800/80 hover:bg-gray-700 text-white w-8 h-8 rounded flex items-center justify-center text-lg" aria-label="拡大">+</button>
+      <button id="zoomOut" class="bg-gray-800/80 hover:bg-gray-700 text-white w-8 h-8 rounded flex items-center justify-center text-lg" aria-label="縮小">-</button>
+      <button id="resetView" class="bg-gray-800/80 hover:bg-gray-700 text-white px-3 h-8 rounded text-xs" aria-label="リセット">リセット</button>
+      <button id="exportSvg" class="bg-gray-800/80 hover:bg-gray-700 text-white px-3 h-8 rounded text-xs" aria-label="SVGエクスポート">SVG出力</button>
+    </div>
+    <div id="emptyState" class="absolute inset-0 flex items-center justify-center text-gray-600 text-sm">
+      YAMLを入力して「描画」をクリック
+    </div>
+  </div>
+</div>
+
+<script>
+const SAMPLE_YAML = `version: "3.8"
+services:
+  nginx:
+    image: nginx:latest
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - api
+      - frontend
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+
+  frontend:
+    image: node:18-alpine
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    environment:
+      - REACT_APP_API_URL=http://api:8000
+
+  api:
+    image: python:3.11-slim
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+    environment:
+      - DATABASE_URL=postgresql://db
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      - ./app:/app
+
+  postgres:
+    image: postgres:15
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_DB=mydb
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=secret
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  worker:
+    image: python:3.11-slim
+    depends_on:
+      - redis
+      - postgres
+    environment:
+      - REDIS_URL=redis://redis:6379
+
+  monitoring:
+    image: grafana/grafana
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+
+  prometheus:
+    image: prom/prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+`;
+
+// Simple YAML parser for docker-compose
+function parseDockerCompose(yaml) {
+  const services = {};
+  const lines = yaml.split('\n');
+  let inServices = false;
+  let currentService = null;
+  let currentSection = null;
+  let indent0 = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trimStart();
+    const indent = raw.length - trimmed.length;
+
+    if (trimmed.startsWith('#') || !trimmed) continue;
+
+    // Top-level "services:"
+    if (/^services\s*:/.test(trimmed) && indent === 0) { inServices = true; indent0 = indent; continue; }
+    if (!inServices) continue;
+    // Another top-level key ends services
+    if (indent === 0 && !/^\s/.test(raw) && !trimmed.startsWith('services')) { inServices = false; continue; }
+
+    const indentLevel = indent;
+
+    // Service name (2 spaces indent under services)
+    if (indentLevel === 2 && trimmed.endsWith(':') && !trimmed.includes(' ')) {
+      currentService = trimmed.slice(0, -1);
+      if (!services[currentService]) services[currentService] = { image:'', ports:[], volumes:[], environment:[], depends_on:[] };
+      currentSection = null;
+      continue;
+    }
+    if (!currentService) continue;
+
+    // Key: value pairs at service level (4 spaces)
+    if (indentLevel === 4) {
+      const kv = trimmed.match(/^(\w[\w_-]*):\s*(.*)/);
+      if (kv) {
+        currentSection = kv[1];
+        if (kv[2]) services[currentService][currentSection] = kv[2];
+      }
+      continue;
+    }
+
+    // List items (6 spaces)
+    if (indentLevel >= 6 && trimmed.startsWith('- ')) {
+      const val = trimmed.slice(2).trim();
+      if (currentSection === 'depends_on' || currentSection === 'ports' || currentSection === 'volumes' || currentSection === 'environment') {
+        if (!Array.isArray(services[currentService][currentSection])) services[currentService][currentSection] = [];
+        services[currentService][currentSection].push(val);
+      }
+    }
+  }
+  return services;
+}
+
+// Graph layout (simple force-directed approximation)
+let nodes = [], edges = [];
+let transform = { x: 0, y: 0, scale: 1 };
+let dragging = null, dragOffset = { x:0, y:0 };
+let panStart = null, panTransform = null;
+let selectedNode = null;
+
+function buildGraph(services) {
+  const names = Object.keys(services).slice(0, 15);
+  const W = canvas.width, H = canvas.height;
+  nodes = names.map((name, i) => {
+    const angle = (2 * Math.PI * i) / names.length;
+    const r = Math.min(W, H) * 0.3;
+    return {
+      id: name,
+      x: W/2 + Math.cos(angle) * r,
+      y: H/2 + Math.sin(angle) * r,
+      data: services[name],
+      hasPort: (services[name].ports || []).length > 0,
+    };
+  });
+  edges = [];
+  names.forEach(name => {
+    (services[name].depends_on || []).forEach(dep => {
+      const depName = dep.split(':')[0].trim();
+      if (names.includes(depName)) {
+        edges.push({ from: name, to: depName });
+      }
+    });
+  });
+  runForceLayout();
+}
+
+function runForceLayout() {
+  const ITER = 150, K = 80, REPEL = 8000, DAMP = 0.85;
+  let vx = nodes.map(() => 0), vy = nodes.map(() => 0);
+  for (let it = 0; it < ITER; it++) {
+    const fx = nodes.map(() => 0), fy = nodes.map(() => 0);
+    // Repulsion
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i+1; j < nodes.length; j++) {
+        const dx = nodes[i].x - nodes[j].x;
+        const dy = nodes[i].y - nodes[j].y;
+        const d = Math.sqrt(dx*dx+dy*dy)+0.1;
+        const f = REPEL / (d*d);
+        fx[i] += dx/d*f; fy[i] += dy/d*f;
+        fx[j] -= dx/d*f; fy[j] -= dy/d*f;
+      }
+    }
+    // Attraction (edges)
+    edges.forEach(e => {
+      const a = nodes.findIndex(n=>n.id===e.from);
+      const b = nodes.findIndex(n=>n.id===e.to);
+      if (a<0||b<0) return;
+      const dx = nodes[b].x-nodes[a].x, dy = nodes[b].y-nodes[a].y;
+      const d = Math.sqrt(dx*dx+dy*dy)+0.1;
+      const f = (d-K)/K;
+      fx[a] += dx/d*f*K; fy[a] += dy/d*f*K;
+      fx[b] -= dx/d*f*K; fy[b] -= dy/d*f*K;
+    });
+    // Center gravity
+    nodes.forEach((n,i) => { fx[i] += (canvas.width/2 - n.x)*0.01; fy[i] += (canvas.height/2 - n.y)*0.01; });
+    nodes.forEach((n,i) => {
+      vx[i] = (vx[i]+fx[i])*DAMP; vy[i] = (vy[i]+fy[i])*DAMP;
+      n.x += vx[i]; n.y += vy[i];
+    });
+  }
+}
+
+const canvas = document.getElementById('graphCanvas');
+const ctx = canvas.getContext('2d');
+
+function resizeCanvas() {
+  const parent = canvas.parentElement;
+  canvas.width = parent.clientWidth;
+  canvas.height = parent.clientHeight;
+}
+
+function drawArrow(ctx, x1,y1,x2,y2,nodeR) {
+  const dx=x2-x1, dy=y2-y1, len=Math.sqrt(dx*dx+dy*dy);
+  if (len<1) return;
+  const ux=dx/len, uy=dy/len;
+  const sx=x1+ux*nodeR, sy=y1+uy*nodeR;
+  const ex=x2-ux*nodeR, ey=y2-uy*nodeR;
+  ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(ex,ey); ctx.stroke();
+  // arrowhead
+  const AL=12, AW=6;
+  ctx.beginPath();
+  ctx.moveTo(ex,ey);
+  ctx.lineTo(ex-ux*AL+uy*AW, ey-uy*AL-ux*AW);
+  ctx.lineTo(ex-ux*AL-uy*AW, ey-uy*AL+ux*AW);
+  ctx.closePath(); ctx.fill();
+}
+
+function render() {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  if (!nodes.length) return;
+  ctx.save();
+  ctx.translate(transform.x, transform.y);
+  ctx.scale(transform.scale, transform.scale);
+
+  const NODE_R = 32;
+  // Draw edges
+  edges.forEach(e => {
+    const a = nodes.find(n=>n.id===e.from), b = nodes.find(n=>n.id===e.to);
+    if (!a||!b) return;
+    ctx.strokeStyle = '#f59e0b'; ctx.fillStyle = '#f59e0b';
+    ctx.lineWidth = 1.5; ctx.setLineDash([6,3]);
+    drawArrow(ctx, a.x,a.y,b.x,b.y,NODE_R);
+    ctx.setLineDash([]);
+  });
+
+  // Draw nodes
+  nodes.forEach(n => {
+    const isSelected = selectedNode === n.id;
+    const color = n.hasPort ? '#10b981' : '#3b82f6';
+    const grad = ctx.createRadialGradient(n.x-8,n.y-8,4,n.x,n.y,NODE_R);
+    grad.addColorStop(0, isSelected ? '#fbbf24' : color+'dd');
+    grad.addColorStop(1, isSelected ? '#f59e0b' : color+'55');
+
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, NODE_R, 0, Math.PI*2);
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.strokeStyle = isSelected ? '#fbbf24' : color;
+    ctx.lineWidth = isSelected ? 3 : 1.5;
+    ctx.stroke();
+
+    // Icon
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 10px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // Label
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillStyle = '#f9fafb';
+    const label = n.id.length > 10 ? n.id.slice(0,9)+'…' : n.id;
+    ctx.fillText(label, n.x, n.y);
+
+    if (n.hasPort) {
+      ctx.font = '9px sans-serif';
+      ctx.fillStyle = '#a7f3d0';
+      ctx.fillText('⚡ port', n.x, n.y + 14);
+    }
+  });
+  ctx.restore();
+}
+
+function parse() {
+  const yaml = document.getElementById('yamlInput').value;
+  const err = document.getElementById('parseError');
+  try {
+    const services = parseDockerCompose(yaml);
+    const count = Object.keys(services).length;
+    if (!count) { err.textContent = 'servicesセクションが見つかりません'; err.classList.remove('hidden'); return; }
+    err.classList.add('hidden');
+    document.getElementById('emptyState').classList.add('hidden');
+    buildGraph(services);
+    transform = { x:0, y:0, scale:1 };
+    selectedNode = null;
+    document.getElementById('detailPanel').classList.add('hidden');
+    render();
+  } catch(e) {
+    err.textContent = '解析エラー: ' + e.message; err.classList.remove('hidden');
+  }
+}
+
+function showDetail(name) {
+  selectedNode = name;
+  const node = nodes.find(n=>n.id===name);
+  if (!node) return;
+  const d = node.data;
+  document.getElementById('detailName').textContent = name;
+  const content = document.getElementById('detailContent');
+  content.innerHTML = [
+    d.image ? `<div><span class="text-gray-500">image:</span> ${d.image}</div>` : '',
+    d.ports?.length ? `<div><span class="text-gray-500">ports:</span><br>${d.ports.map(p=>`<span class="ml-2 text-green-400">${p}</span>`).join('<br>')}</div>` : '',
+    d.volumes?.length ? `<div><span class="text-gray-500">volumes:</span> ${d.volumes.length}件</div>` : '',
+    d.environment?.length ? `<div><span class="text-gray-500">env vars:</span> ${d.environment.length}件</div>` : '',
+    d.depends_on?.length ? `<div><span class="text-gray-500">depends_on:</span><br>${d.depends_on.map(x=>`<span class="ml-2 text-yellow-400">${x}</span>`).join('<br>')}</div>` : '',
+  ].filter(Boolean).join('');
+  document.getElementById('detailPanel').classList.remove('hidden');
+}
+
+// Canvas interaction
+canvas.addEventListener('mousedown', e => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left - transform.x) / transform.scale;
+  const my = (e.clientY - rect.top - transform.y) / transform.scale;
+  const hit = nodes.find(n => Math.hypot(n.x-mx, n.y-my) < 34);
+  if (hit) {
+    dragging = hit;
+    dragOffset = { x: hit.x - mx, y: hit.y - my };
+    showDetail(hit.id);
+    render();
+  } else {
+    panStart = { x: e.clientX, y: e.clientY };
+    panTransform = { ...transform };
+  }
+});
+canvas.addEventListener('mousemove', e => {
+  if (dragging) {
+    const rect = canvas.getBoundingClientRect();
+    const mx = (e.clientX - rect.left - transform.x) / transform.scale;
+    const my = (e.clientY - rect.top - transform.y) / transform.scale;
+    dragging.x = mx + dragOffset.x;
+    dragging.y = my + dragOffset.y;
+    render();
+  } else if (panStart) {
+    transform.x = panTransform.x + (e.clientX - panStart.x);
+    transform.y = panTransform.y + (e.clientY - panStart.y);
+    render();
+  }
+});
+canvas.addEventListener('mouseup', () => { dragging = null; panStart = null; });
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.1 : 0.9;
+  transform.scale = Math.max(0.3, Math.min(3, transform.scale * factor));
+  render();
+}, { passive: false });
+
+document.getElementById('zoomIn').addEventListener('click', () => { transform.scale = Math.min(3, transform.scale*1.2); render(); });
+document.getElementById('zoomOut').addEventListener('click', () => { transform.scale = Math.max(0.3, transform.scale/1.2); render(); });
+document.getElementById('resetView').addEventListener('click', () => { transform={x:0,y:0,scale:1}; render(); });
+document.getElementById('parseBtn').addEventListener('click', parse);
+document.getElementById('sampleBtn').addEventListener('click', () => { document.getElementById('yamlInput').value = SAMPLE_YAML; parse(); });
+
+document.getElementById('exportSvg').addEventListener('click', () => {
+  if (!nodes.length) return;
+  const W=canvas.width, H=canvas.height;
+  const NODE_R=32;
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" style="background:#030712">`;
+  svg += `<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#f59e0b"/></marker></defs>`;
+  edges.forEach(e => {
+    const a=nodes.find(n=>n.id===e.from), b=nodes.find(n=>n.id===e.to);
+    if (!a||!b) return;
+    const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);
+    if(len<1)return;
+    const ux=dx/len,uy=dy/len;
+    svg+=`<line x1="${a.x+ux*NODE_R}" y1="${a.y+uy*NODE_R}" x2="${b.x-ux*NODE_R}" y2="${b.y-uy*NODE_R}" stroke="#f59e0b" stroke-width="2" stroke-dasharray="6,3" marker-end="url(#arrow)"/>`;
+  });
+  nodes.forEach(n => {
+    const color=n.hasPort?'#10b981':'#3b82f6';
+    svg+=`<circle cx="${n.x}" cy="${n.y}" r="${NODE_R}" fill="${color}88" stroke="${color}" stroke-width="2"/>`;
+    svg+=`<text x="${n.x}" y="${n.y+4}" text-anchor="middle" fill="#f9fafb" font-size="11" font-family="sans-serif" font-weight="bold">${n.id}</text>`;
+  });
+  svg += '</svg>';
+  const blob = new Blob([svg], {type:'image/svg+xml'});
+  const a = document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='docker-compose-graph.svg'; a.click();
+});
+
+resizeCanvas();
+window.addEventListener('resize', () => { resizeCanvas(); render(); });
+document.getElementById('yamlInput').value = SAMPLE_YAML;
+parse();
+</script>
+</body>
+</html>
